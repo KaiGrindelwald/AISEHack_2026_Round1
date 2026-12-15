@@ -113,6 +113,9 @@ class CFG:
                                          # is a RANDOM split -> matches the LB).
     N_FOLDS    = 5
     N_SEEDS    = 3                       # GNN seeds per fold per task group
+    INNER_VAL_FOLDS = 8                  # early stopping uses 1/8 of the TRAINING fold
+                                         # (scaffold-grouped), never the held-out fold,
+                                         # so GNN OOF is as unbiased as the tree legs'.
     BASE_SEED  = 42
 
     # D-MPNN (bigger + longer than the v1 baseline)
@@ -497,7 +500,7 @@ def group_mean_r2(y_true, y_pred_group, gidx):
 # =============================================================================
 # SECTION 7: SCAFFOLD SPLIT CV
 # =============================================================================
-def scaffold_kfold(smiles_list, n_folds, seed):
+def scaffold_kfold(smiles_list, n_folds, seed, verbose=True):
     """Murcko-scaffold grouped K-fold (balanced greedy assignment)."""
     groups = defaultdict(list)
     for i, smi in enumerate(smiles_list):
@@ -518,7 +521,8 @@ def scaffold_kfold(smiles_list, n_folds, seed):
         for i in idx_set:
             fold_of[i] = f
         sizes[f] += len(idx_set)
-    print(f"[cv] scaffold groups: {len(sets)}, fold sizes: {sizes}")
+    if verbose:
+        print(f"[cv] scaffold groups: {len(sets)}, fold sizes: {sizes}")
     return fold_of
 
 
@@ -601,26 +605,37 @@ def train_one_model(cfg, train_graphs, val_graphs, y_val_raw, gidx,
     return model.cpu(), best_r2
 
 
-def run_gnn_cv(cfg, graphs, y_all, desc_all, folds, multitask, variant_id):
+def run_gnn_cv(cfg, graphs, y_all, desc_all, folds, multitask, variant_id, smiles):
     """
     Scaffold CV for one GNN flavor. Returns models=list of (gidx, model) and
     OOF preds [N, N_TARGETS]. `variant_id` offsets seeds so multi-task and
     single-task flavors don't produce identical models.
+
+    Early stopping picks the epoch on an inner scaffold split of the training
+    fold. Selecting it on the held-out fold (the previous behaviour) leaks: the
+    reported OOF R2 is optimistic, and the stacker, fitted on those OOF preds,
+    over-weights the GNN legs relative to the tree legs, which have no such
+    selection step.
     """
     groups = task_groups(multitask, cfg.N_TARGETS)
     oof = np.full_like(y_all, np.nan, dtype=np.float64)
     models = []
 
     for fold in range(cfg.N_FOLDS):
-        tr_idx = np.where(folds != fold)[0]
+        outer_tr = np.where(folds != fold)[0]
         va_idx = np.where(folds == fold)[0]
+        inner = scaffold_kfold([smiles[i] for i in outer_tr], cfg.INNER_VAL_FOLDS,
+                               cfg.BASE_SEED + 7 * fold + 1, verbose=False)
+        es_idx = outer_tr[inner == 0]          # early-stopping set
+        tr_idx = outer_tr[inner != 0]          # fit set
         tr_g = [graphs[i] for i in tr_idx]
+        es_g = [graphs[i] for i in es_idx]
         va_g = [graphs[i] for i in va_idx]
 
         dm = desc_all[tr_idx].mean(0)
         ds = desc_all[tr_idx].std(0);  ds[ds < 1e-6] = 1.0
 
-        print(f"[fold {fold}] train={len(tr_idx)} val={len(va_idx)}")
+        print(f"[fold {fold}] fit={len(tr_idx)} early-stop={len(es_idx)} held-out={len(va_idx)}")
         for gidx in groups:
             gname = "+".join(cfg.TARGETS[i] for i in gidx)
             ym = np.nanmean(y_all[tr_idx][:, gidx], axis=0)
@@ -631,7 +646,7 @@ def run_gnn_cv(cfg, graphs, y_all, desc_all, folds, multitask, variant_id):
                 seed = (cfg.BASE_SEED + 100000 * variant_id + 1000 * fold
                         + 100 * gidx[0] + s)
                 model, _ = train_one_model(
-                    cfg, tr_g, va_g, y_all[va_idx], gidx,
+                    cfg, tr_g, es_g, y_all[es_idx], gidx,
                     (dm, ds), (ym, ys), seed, tag=f"v{variant_id}/fold{fold}/{gname}/seed{s}")
                 models.append((gidx, model))
                 va_loader = DataLoader(va_g, batch_size=cfg.BATCH_SIZE * 2)
@@ -752,7 +767,19 @@ def build_tree_legs(cfg, smiles, uniq, y_all, folds):
 # =============================================================================
 # SECTION 10: STACKING (per-target NNLS meta-learner over all legs)
 # =============================================================================
-def stack_ensemble(cfg, y_all, legs):
+def _fit_stack(P, y):
+    """NNLS weights + intercept on centred OOF preds; uniform if degenerate."""
+    k = P.shape[1]
+    if (not HAVE_SCIPY) or k == 1 or len(y) < 5:
+        return np.ones(k) / k, 0.0
+    Pm = P.mean(0); ym = y.mean()
+    w, _ = nnls(P - Pm, y - ym)
+    if w.sum() <= 1e-8:
+        return np.ones(k) / k, 0.0
+    return w, float(ym - Pm @ w)
+
+
+def stack_ensemble(cfg, y_all, legs, folds=None):
     """
     Per target, fit non-negative weights + intercept on the legs' OOF preds via
     NNLS (least-squares == maximizing R^2). Robust: non-negative weights avoid
@@ -772,24 +799,28 @@ def stack_ensemble(cfg, y_all, legs):
         y = y_all[:, i]
         fit = np.isfinite(y) & np.all(np.isfinite(P), axis=1)
 
-        if (not HAVE_SCIPY) or len(names) == 1 or fit.sum() < 5:
-            w = np.ones(len(names)) / len(names)
-            b = 0.0
-        else:
-            Pm = P[fit].mean(0); ym = y[fit].mean()
-            w, _ = nnls(P[fit] - Pm, y[fit] - ym)
-            if w.sum() <= 1e-8:                       # degenerate -> uniform
-                w = np.ones(len(names)) / len(names)
-                b = 0.0
-            else:
-                b = float(ym - Pm @ w)
-
+        w, b = _fit_stack(P[fit], y[fit])
         final_oof[:, i] = P @ w + b
         final_test[:, i] = T @ w + b
         r = r2_score_np(y, final_oof[:, i])
-        info[t] = {"weights": dict(zip(names, np.round(w, 3))), "intercept": round(float(b), 3), "r2": r}
+
+        # The weights above were fitted on the very OOF rows they're scored on,
+        # so `r` is slightly optimistic. Cross-fit them (fit on other folds,
+        # score this fold) for the number to report.
+        r_cv = np.nan
+        if folds is not None:
+            cv_pred = np.full_like(y, np.nan, dtype=np.float64)
+            for f in np.unique(folds):
+                tr = fit & (folds != f)
+                te = folds == f
+                wf, bf = _fit_stack(P[tr], y[tr])
+                cv_pred[te] = P[te] @ wf + bf
+            r_cv = r2_score_np(y, cv_pred)
+
+        info[t] = {"weights": dict(zip(names, np.round(w, 3))), "intercept": round(float(b), 3),
+                   "r2": r, "r2_crossfit": r_cv}
         wstr = ", ".join(f"{n}:{wi:.2f}" for n, wi in zip(names, w))
-        print(f"[stack] {t}: R2={r:.4f}  ({wstr}; b={b:.2f})")
+        print(f"[stack] {t}: R2={r:.4f} (cross-fitted {r_cv:.4f})  ({wstr}; b={b:.2f})")
 
     total, per = mean_r2(y_all, final_oof)
     print("=" * 60)
@@ -856,6 +887,9 @@ def log_results(cfg, y_all, folds, leg_oofs, final_oof, stack_info,
         "stack_R2_mean": round(mean_r2(y_all, final_oof)[0], 5),
         "stack_R2_tg":   round(stack_per.get(cfg.TARGETS[0], np.nan), 5),
         "stack_R2_egc":  round(stack_per.get(cfg.TARGETS[1], np.nan), 5),
+        "stack_R2_crossfit": round(float(np.nanmean([v.get("r2_crossfit", np.nan)
+                                    for v in (stack_info or {}).values()] or [np.nan])), 5)
+                             if stack_info else "",
         # per-leg OOF mean R2 (blank if that leg wasn't run)
         "gnn_mt_R2":     m_of(leg_oofs.get("gnn_mt")),
         "gnn_st_R2":     m_of(leg_oofs.get("gnn_st")),
@@ -895,11 +929,31 @@ def log_results(cfg, y_all, folds, leg_oofs, final_oof, stack_info,
 # =============================================================================
 # SECTION 13: MAIN
 # =============================================================================
+def parse_args(cfg):
+    """Optional CLI overrides. parse_known_args so Jupyter's own argv is ignored."""
+    import argparse
+    ap = argparse.ArgumentParser(description="AISEHack 2026 polymer Tg/Egc pipeline")
+    ap.add_argument("--data-dir", help="folder with train.csv and test.csv")
+    ap.add_argument("--debug", action="store_true", help="tiny fast smoke run")
+    ap.add_argument("--cv", choices=["scaffold", "random"])
+    args, _ = ap.parse_known_args()
+    if args.data_dir:
+        cfg.DATA_DIR = args.data_dir
+    if args.debug:
+        cfg.DEBUG = True
+    if args.cv:
+        cfg.CV_TYPE = args.cv
+
+
 def main():
     cfg = CFG
+    parse_args(cfg)
     t_start = time.time()
     if cfg.DEBUG:
-        cfg.EPOCHS, cfg.N_SEEDS, cfg.PATIENCE = 3, 1, 3
+        cfg.EPOCHS, cfg.N_SEEDS, cfg.PATIENCE, cfg.TTA = 3, 1, 3, 1
+        cfg.XGB_PARAMS = {**cfg.XGB_PARAMS, "n_estimators": 60}
+        cfg.CAT_PARAMS = {**cfg.CAT_PARAMS, "iterations": 60}
+        cfg.LGB_PARAMS = {**cfg.LGB_PARAMS, "n_estimators": 60}
     seed_everything(cfg.BASE_SEED)
     print(f"[cfg] device={cfg.DEVICE}, gnn_variants={cfg.GNN_VARIANTS}, "
           f"legs: lgb={cfg.USE_LGB and HAVE_LGB} xgb={cfg.USE_XGB and HAVE_XGB} "
@@ -928,7 +982,7 @@ def main():
         mt = (variant == "multitask")
         name = "gnn_mt" if mt else "gnn_st"
         print(f"\n########## GNN leg: {variant} ##########")
-        models, oof = run_gnn_cv(cfg, graphs, y_all, desc_all, folds, mt, vid)
+        models, oof = run_gnn_cv(cfg, graphs, y_all, desc_all, folds, mt, vid, smiles)
         test_pred = predict_test_wide(cfg, models, uniq)
         legs.append((name, oof, test_pred))
         leg_oofs[name] = oof
@@ -946,7 +1000,7 @@ def main():
         print("[stack] single leg -> using it directly.")
         final_oof, final_test, stack_info = legs[0][1], legs[0][2], {}
     else:
-        final_oof, final_test, stack_info = stack_ensemble(cfg, y_all, legs)
+        final_oof, final_test, stack_info = stack_ensemble(cfg, y_all, legs, folds)
 
     # --- persist OOF + submission + log -----------------------------------
     oof_df = wide[["smiles"]].copy()
